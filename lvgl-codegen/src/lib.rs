@@ -8,7 +8,7 @@ use quote::{format_ident, ToTokens};
 use regex::Regex;
 use std::collections::HashMap;
 use std::error::Error;
-use syn::{FnArg, ForeignItem, ForeignItemFn, Item, ReturnType};
+use syn::{parse_str, FnArg, ForeignItem, ForeignItemFn, Item, ReturnType, TypePath};
 
 type CGResult<T> = Result<T, Box<dyn Error>>;
 
@@ -17,10 +17,12 @@ const LIB_PREFIX: &str = "lv_";
 lazy_static! {
     static ref TYPE_MAPPINGS: HashMap<&'static str, &'static str> = [
         ("u16", "u16"),
+        ("u32", "u32"),
         ("i32", "i32"),
+        ("i16", "i16"),
         ("u8", "u8"),
+        ("i8", "i8"),
         ("bool", "bool"),
-        ("* const cty :: c_char", "_"),
     ]
     .iter()
     .cloned()
@@ -136,15 +138,14 @@ impl Rusty for LvFunc {
             // function returns something
             _ => {
                 let return_value: &LvType = self.ret.as_ref().unwrap();
-                match return_value.literal_name.as_str() {
-                    "bool" => quote!(bool),
-                    "u32" => quote!(u32),
-                    "i32" => quote!(i32),
-                    "u16" => quote!(u16),
-                    "i16" => quote!(i16),
-                    "u8" => quote!(u8),
-                    "i8" => quote!(i8),
-                    _ => return Err(WrapperError::Skip)
+                if !return_value.is_pointer() {
+                    parse_str(&return_value.literal_name).expect(&format!(
+                        "Cannot parse {} as type",
+                        return_value.literal_name
+                    ))
+                } else {
+                    println!("Return value is pointer ({})", return_value.literal_name);
+                    return Err(WrapperError::Skip);
                 }
             }
         };
@@ -158,32 +159,32 @@ impl Rusty for LvFunc {
         //
         // - Iif the first argument (of the C function) is const then we require a &self immutable reference, otherwise an &mut self reference
         // - The arguments will be appended to the accumulator (args_accumulator) as they are generated in the closure
-        let args_decl = self
-            .args
-            .iter()
-            .enumerate()
-            .fold(quote!(), |args_accumulator, (arg_idx, arg)| {
-                let next_arg = if arg_idx == 0 {
-                    if arg.get_type().is_const() {
-                        quote!(&self)
+        let args_decl =
+            self.args
+                .iter()
+                .enumerate()
+                .fold(quote!(), |args_accumulator, (arg_idx, arg)| {
+                    let next_arg = if arg_idx == 0 {
+                        if arg.get_type().is_const() {
+                            quote!(&self)
+                        } else {
+                            quote!(&mut self)
+                        }
                     } else {
-                        quote!(&mut self)
+                        arg.code(self).unwrap()
+                    };
+
+                    // If the accummulator is empty then we call quote! only with the next_arg content
+                    if args_accumulator.is_empty() {
+                        quote! {#next_arg}
                     }
-                } else {
-                    arg.code(self).unwrap()
-                };
+                    // Otherwise we append next_arg at the end of the accumulator
+                    else {
+                        quote! {#args_accumulator, #next_arg}
+                    }
+                });
 
-                // If the accummulator is empty then we call quote! only with the next_arg content
-                if args_accumulator.is_empty() {
-                    quote! {#next_arg}
-                }
-                // Otherwise we append next_arg at the end of the accumulator
-                else {
-                    quote! {#args_accumulator, #next_arg}
-                }
-            });
-
-        let args_processing = self
+        let args_preprocessing = self
             .args
             .iter()
             .enumerate()
@@ -192,7 +193,31 @@ impl Rusty for LvFunc {
                 let next_arg = if i == 0 {
                     quote!()
                 } else {
-                    let var = arg.get_processing();
+                    let var = arg.get_preprocessing();
+                    quote!(#var)
+                };
+                if args.is_empty() {
+                    quote! {
+                        #next_arg
+                    }
+                } else {
+                    quote! {
+                        #args
+                        #next_arg
+                    }
+                }
+            });
+
+        let args_postprocessing = self
+            .args
+            .iter()
+            .enumerate()
+            .fold(quote!(), |args, (i, arg)| {
+                // if first arg is `const`, then it should be immutable
+                let next_arg = if i == 0 {
+                    quote!()
+                } else {
+                    let var = arg.get_postprocessing();
                     quote!(#var)
                 };
                 if args.is_empty() {
@@ -212,27 +237,30 @@ impl Rusty for LvFunc {
         // - The first argument will be always self.core.raw().as_mut() (see quote! when arg_idx == 0), it's most likely a pointer to lv_obj_t
         //   TODO: When handling getters this should be self.raw().as_ptr() instead, this also requires updating args_decl
         // - The arguments will be appended to the accumulator (args_accumulator) as they are generated in the closure
-        let ffi_args = self
-            .args
-            .iter()
-            .enumerate()
-            .fold(quote!(), |args_accumulator, (arg_idx, arg)| {
-                let next_arg = if arg_idx == 0 {
-                    quote!(self.core.raw().as_mut())
-                } else {
-                    let var = arg.get_value_usage();
-                    quote!(#var)
-                };
+        let ffi_args =
+            self.args
+                .iter()
+                .enumerate()
+                .fold(quote!(), |args_accumulator, (arg_idx, arg)| {
+                    let next_arg = if arg_idx == 0 {
+                        quote!(self.core.raw().as_mut())
+                    } else if arg.typ.is_mut_native_object() {
+                        let var = arg.get_value_usage();
+                        quote! {#var.raw().as_mut()}
+                    } else {
+                        let var = arg.get_value_usage();
+                        quote!(#var)
+                    };
 
-                // If the accummulator is empty then we call quote! only with the next_arg content
-                if args_accumulator.is_empty() {
-                    quote! {#next_arg}
-                }
-                // Otherwise we append next_arg at the end of the accumulator
-                else {
-                    quote! {#args_accumulator, #next_arg}
-                }
-            });
+                    // If the accummulator is empty then we call quote! only with the next_arg content
+                    if args_accumulator.is_empty() {
+                        quote! {#next_arg}
+                    }
+                    // Otherwise we append next_arg at the end of the accumulator
+                    else {
+                        quote! {#args_accumulator, #next_arg}
+                    }
+                });
 
         // NOTE: When the function returns something we can 'avoid' placing an Ok() at the end.
         let explicit_ok = if return_type.is_empty() {
@@ -243,19 +271,19 @@ impl Rusty for LvFunc {
 
         // Append a semicolon at the end of the unsafe code only if there's no return value.
         // Otherwise we should remove it
-        let optional_semicolon= match self.ret {
+        let optional_semicolon = match self.ret {
             None => quote!(;),
-            _ => quote!()
+            _ => quote!(),
         };
 
         Ok(quote! {
             pub fn #func_name(#args_decl) -> #return_type {
-                #args_processing
                 unsafe {
+                    #args_preprocessing
                     lvgl_sys::#original_func_name(#ffi_args)#optional_semicolon
+                    #args_postprocessing
+                    #explicit_ok
                 }
-
-                #explicit_ok
             }
         })
     }
@@ -310,19 +338,45 @@ impl LvArg {
             .unwrap_or_else(|_| format_ident!("r#{}", self.name.as_str()))
     }
 
-    pub fn get_processing(&self) -> TokenStream {
+    pub fn get_preprocessing(&self) -> TokenStream {
         // TODO: A better way to handle this, instead of `is_sometype()`, is using the Rust
         //       type system itself.
 
-        // No need to pre-process this type of argument
-        quote! {}
+        if self.get_type().is_mut_str() {
+            // Convert CString to *mut i8
+            let name = format_ident!("{}", &self.name);
+            let name_raw = format_ident!("{}_raw", &self.name);
+            quote! {
+                let #name_raw = #name.clone().into_raw();
+            }
+        } else {
+            quote! {}
+        }
+    }
+
+    pub fn get_postprocessing(&self) -> TokenStream {
+        if self.get_type().is_mut_str() {
+            // Convert *mut i8 back to CString
+            let name = format_ident!("{}", &self.name);
+            let name_raw = format_ident!("{}_raw", &self.name);
+            quote! {
+                *#name = cstr_core::CString::from_raw(#name_raw);
+            }
+        } else {
+            quote! {}
+        }
     }
 
     pub fn get_value_usage(&self) -> TokenStream {
         let ident = self.get_name_ident();
-        if self.typ.is_str() {
+        if self.typ.is_const_str() {
             quote! {
                 #ident.as_ptr()
+            }
+        } else if self.typ.is_mut_str() {
+            let ident_raw = format_ident!("{}_raw", &ident);
+            quote! {
+                #ident_raw
             }
         } else {
             quote! {
@@ -373,8 +427,24 @@ impl LvType {
         self.literal_name.starts_with("const ")
     }
 
-    pub fn is_str(&self) -> bool {
-        self.literal_name.ends_with("* const cty :: c_char")
+    pub fn is_const_str(&self) -> bool {
+        self.literal_name == "* const cty :: c_char"
+    }
+
+    pub fn is_mut_str(&self) -> bool {
+        self.literal_name == "* mut cty :: c_char"
+    }
+
+    pub fn is_mut_native_object(&self) -> bool {
+        self.literal_name == "* mut lv_obj_t"
+    }
+
+    pub fn is_pointer(&self) -> bool {
+        self.literal_name.starts_with('*')
+    }
+
+    pub fn is_array(&self) -> bool {
+        self.literal_name.starts_with("* mut *")
     }
 }
 
@@ -382,23 +452,34 @@ impl Rusty for LvType {
     type Parent = LvArg;
 
     fn code(&self, _parent: &Self::Parent) -> WrapperResult<TokenStream> {
-        match TYPE_MAPPINGS.get(self.literal_name.as_str()) {
-            Some(name) => {
-                let val = if self.is_str() {
-                    quote!(&cstr_core::CStr)
-                } else if self.literal_name.contains("lv_") {
-                    let ident = format_ident!("{}", name);
-                    quote!(&#ident)
-                } else {
-                    let ident = format_ident!("{}", name);
-                    quote!(#ident)
-                };
-                Ok(quote! {
-                    #val
-                })
+        let val = if self.is_const_str() {
+            quote!(&cstr_core::CStr)
+        } else if self.is_mut_str() {
+            quote!(&mut cstr_core::CString)
+        } else if self.is_mut_native_object() {
+            quote!(&mut impl NativeObject)
+        } else if self.is_array() {
+            println!("Array as argument ({})", self.literal_name);
+            return Err(WrapperError::Skip);
+        } else {
+            let literal_name = self.literal_name.as_str();
+            let raw_name = literal_name.replace("* const ", "").replace("* mut ", "");
+            if raw_name == "cty :: c_void" {
+                println!("Void pointer as argument ({literal_name})");
+                return Err(WrapperError::Skip);
             }
-            None => Err(WrapperError::Skip),
-        }
+            let ty: TypePath =
+                parse_str(&raw_name).expect(&format!("Cannot parse {raw_name} to a type"));
+            if self.literal_name.starts_with("* mut") {
+                quote!(&mut #ty)
+            } else if self.literal_name.starts_with("*") {
+                quote!(&#ty)
+            } else {
+                quote!(#ty)
+            }
+        };
+
+        Ok(val)
     }
 }
 
@@ -637,6 +718,41 @@ mod test {
     }
 
     #[test]
+    fn generate_method_wrapper_for_mut_str_types_as_argument() {
+        let bindgen_code = quote! {
+            extern "C" {
+                pub fn lv_dropdown_get_selected_str(obj: *const lv_obj_t, buf: *mut cty::c_char, buf_size: u32);
+            }
+        };
+        let cg = CodeGen::load_func_defs(bindgen_code.to_string().as_str()).unwrap();
+
+        let dropdown_get_selected_str = cg.get(0).unwrap().clone();
+        let parent_widget = LvWidget {
+            name: "dropdown".to_string(),
+            methods: vec![],
+        };
+
+        let code = dropdown_get_selected_str.code(&parent_widget).unwrap();
+        let expected_code = quote! {
+
+            pub fn get_selected_str(&mut self, buf: &mut cstr_core::CString, buf_size:u32) -> () {
+                unsafe {
+                    let buf_raw = buf.clone().into_raw();
+                    lvgl_sys::lv_dropdown_get_selected_str(
+                        self.core.raw().as_mut(),
+                        buf_raw,
+                        buf_size
+                    );
+                    *buf = cstr_core::CString::from_raw(buf_raw);
+                }
+            }
+
+        };
+
+        assert_eq!(code.to_string(), expected_code.to_string());
+    }
+
+    #[test]
     fn generate_method_wrapper_for_void_return() {
         let bindgen_code = quote! {
             extern "C" {
@@ -661,6 +777,40 @@ mod test {
                     lvgl_sys::lv_label_set_text(
                         self.core.raw().as_mut(),
                         text.as_ptr()
+                    );
+                }
+            }
+        };
+        assert_eq!(code.to_string(), expected_code.to_string());
+    }
+
+    #[test]
+    fn generate_method_wrapper_with_mut_obj_parameter() {
+        let bindgen_code = quote! {
+            extern "C" {
+                pub fn lv_arc_rotate_obj_to_angle(
+                    obj: *const lv_obj_t,
+                    obj_to_rotate: *mut lv_obj_t,
+                    r_offset: lv_coord_t,
+                );
+            }
+        };
+        let cg = CodeGen::load_func_defs(bindgen_code.to_string().as_str()).unwrap();
+
+        let arc_rotate_obj_to_angle = cg.get(0).unwrap().clone();
+        let parent_widget = LvWidget {
+            name: "arc".to_string(),
+            methods: vec![],
+        };
+
+        let code = arc_rotate_obj_to_angle.code(&parent_widget).unwrap();
+        let expected_code = quote! {
+            pub fn rotate_obj_to_angle(&mut self, obj_to_rotate: &mut impl NativeObject, r_offset: lv_coord_t) -> () {
+                unsafe {
+                    lvgl_sys::lv_arc_rotate_obj_to_angle(
+                        self.core.raw().as_mut(),
+                        obj_to_rotate.raw().as_mut(),
+                        r_offset
                     );
                 }
             }
