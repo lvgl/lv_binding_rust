@@ -12,7 +12,25 @@ use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 
 /// Represents a native LVGL object.
-pub trait NativeObject {
+///
+/// # Safety
+///
+/// `raw()` must return a pointer to a valid `lv_obj_t`. The object must stay
+/// valid for as long as safe code can use the implementing value. The functions
+/// of this crate pass the pointer to LVGL without a check.
+///
+/// An implementation without `unsafe` does not compile:
+///
+/// ```compile_fail,E0200
+/// struct Fake;
+///
+/// impl lvgl::NativeObject for Fake {
+///     fn raw(&self) -> core::ptr::NonNull<lvgl::sys::lv_obj_t> {
+///         core::ptr::NonNull::dangling()
+///     }
+/// }
+/// ```
+pub unsafe trait NativeObject {
     /// Provide common way to access to the underlying native object pointer.
     fn raw(&self) -> NonNull<lvgl_sys::lv_obj_t>;
 }
@@ -71,7 +89,8 @@ impl<'a> Obj<'a> {
     }
 }
 
-impl NativeObject for Obj<'_> {
+// Safety: LVGL created the object, or the caller of `from_raw` guarantees that it is valid.
+unsafe impl NativeObject for Obj<'_> {
     fn raw(&self) -> ptr::NonNull<lvgl_sys::lv_obj_t> {
         self.raw
     }
@@ -204,7 +223,8 @@ macro_rules! define_object {
             }
         }
 
-        impl $crate::NativeObject for $item<'_> {
+        // Safety: the pointer comes from the `Obj` in `core`.
+        unsafe impl $crate::NativeObject for $item<'_> {
             fn raw(&self) -> core::ptr::NonNull<lvgl_sys::lv_obj_t> {
                 self.core.raw()
             }
