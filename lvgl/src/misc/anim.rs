@@ -48,8 +48,10 @@ impl Animation {
             anim.raw.current_value = start;
             anim.raw.end_value = end;
             anim.raw.user_data = Box::<F>::into_raw(Box::new(animator)) as *mut _;
-            anim.raw.var = target as *mut _ as *mut _;
-            anim.raw.exec_cb = Some(animator_trampoline::<'a, 'b, T, F>);
+            // LVGL keeps `var` after this function returns, so it must be the LVGL object and not
+            // the Rust wrapper, which can move or be dropped.
+            anim.raw.var = target.raw().as_ptr() as *mut _;
+            anim.raw.exec_cb = Some(animator_trampoline::<'a, F>);
 
             Ok(anim)
         }
@@ -104,19 +106,21 @@ impl Animation {
     }
 }
 
-unsafe extern "C" fn animator_trampoline<'a, 'b, T, F>(obj: *mut c_void, val: i32)
+unsafe extern "C" fn animator_trampoline<'a, F>(obj: *mut c_void, val: i32)
 where
-    T: Widget<'b>,
     F: FnMut(&mut Obj, i32) + 'a,
 {
     unsafe {
-        let anim =
-            NonNull::new(lvgl_sys::lv_anim_get(obj, None) as *mut lvgl_sys::lv_anim_t).unwrap();
-        // yes, we have to do it this way. Casting `obj` directly to `&mut Obj` segfaults
-        let obj = (*(obj as *mut T)).raw();
+        // LVGL also animates objects itself, for example to scroll them. Search with this function
+        // to get the animation that holds an `F`.
+        let anim = NonNull::new(lvgl_sys::lv_anim_get(
+            obj,
+            Some(animator_trampoline::<'a, F>),
+        ))
+        .unwrap();
         if !anim.as_ref().user_data.is_null() {
-            let callback = &mut *(obj.as_ref().user_data as *mut F);
-            let mut obj_nondrop = Obj::from_raw(obj).unwrap();
+            let callback = &mut *(anim.as_ref().user_data as *mut F);
+            let mut obj_nondrop = Obj::from_raw(NonNull::new(obj as *mut _).unwrap()).unwrap();
             callback(&mut obj_nondrop, val);
             mem::forget(obj_nondrop)
         }
@@ -127,7 +131,8 @@ where
 mod test {
     use super::*;
     use crate::widgets::Btn;
-    use crate::Display;
+    use crate::{Display, NativeObject};
+    use core::cell::Cell;
 
     #[test]
     fn anim_test() {
@@ -138,5 +143,26 @@ mod test {
         let mut anim =
             Animation::new(&mut btn, Duration::from_millis(10), 0, 100, |_, _| {}).unwrap();
         anim.start();
+    }
+
+    #[test]
+    fn animates_the_object_after_the_wrapper_changes() {
+        crate::tests::initialize_test(true);
+        let display = Display::default();
+        let mut screen = display.get_scr_act().unwrap();
+        let mut btn = Btn::create(&mut screen).unwrap();
+        let target = btn.raw();
+        let animated = Cell::new(None);
+        let mut anim = Animation::new(&mut btn, Duration::from_millis(10), 0, 100, |obj, val| {
+            animated.set(Some((obj.raw(), val)))
+        })
+        .unwrap();
+
+        // Put a different widget at the address of the wrapper.
+        btn = Btn::create(&mut screen).unwrap();
+        assert_ne!(btn.raw(), target);
+
+        anim.start();
+        assert_eq!(animated.get(), Some((target, 0)));
     }
 }
