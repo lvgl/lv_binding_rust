@@ -12,7 +12,8 @@ impl Screen<'_> {
     }
 }
 
-impl NativeObject for Screen<'_> {
+// Safety: the pointer comes from the `Obj` in `raw`.
+unsafe impl NativeObject for Screen<'_> {
     fn raw(&self) -> core::ptr::NonNull<lvgl_sys::lv_obj_t> {
         self.raw.raw()
     }
